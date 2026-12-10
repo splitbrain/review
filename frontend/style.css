@@ -150,6 +150,10 @@ body {
   overflow: auto;
   position: relative;
   min-height: 0;
+  /* An opaque background lets the browser scroll this pane on its own
+     compositor layer. With a transparent one, the browser must ask the main
+     thread which element each new scroll goes to. */
+  background: var(--rv-bg);
 }
 
 .code-content pre {

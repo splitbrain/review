@@ -6,12 +6,14 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 
 	"review/internal/filetree"
 	"review/internal/gitstatus"
 	"review/internal/highlight"
+	"review/internal/markdown"
 	"review/internal/safepath"
 	"review/internal/store"
 )
@@ -43,6 +45,7 @@ const binarySniffLen = 8000
 type fileResponse struct {
 	HTML          string                       `json:"html"`
 	Language      string                       `json:"language"`
+	Renderable    bool                         `json:"renderable"` // the file can also be shown rendered
 	DiffLines     map[int]gitstatus.LineChange `json:"diffLines,omitempty"`
 	DiffHunks     []gitstatus.DiffHunk         `json:"diffHunks,omitempty"`
 	DiffDeletions []gitstatus.DiffDeletion     `json:"diffDeletions,omitempty"`
@@ -72,6 +75,13 @@ func (h *handlers) handleFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	renderable := isRenderable(path)
+	rendered := r.URL.Query().Get("view") == "rendered"
+	if rendered && !renderable {
+		jsonError(w, "file cannot be rendered", http.StatusBadRequest)
+		return
+	}
+
 	content, err := os.ReadFile(absPath)
 	if err != nil {
 		jsonError(w, "file not found", http.StatusNotFound)
@@ -83,10 +93,17 @@ func (h *handlers) handleFile(w http.ResponseWriter, r *http.Request) {
 	}
 
 	hl := h.highlighter.Highlight(path, string(content))
+	if rendered {
+		if hl.HTML, err = markdown.Render(content); err != nil {
+			jsonError(w, fmt.Sprintf("failed to render: %v", err), http.StatusInternalServerError)
+			return
+		}
+	}
 	diff := gitstatus.GetFileDiff(h.rootDir, h.base, path, content)
 	resp := fileResponse{
 		HTML:          hl.HTML,
 		Language:      hl.Language,
+		Renderable:    renderable,
 		DiffLines:     diff.Lines,
 		DiffHunks:     diff.Hunks,
 		DiffDeletions: diff.Deletions,
@@ -97,6 +114,7 @@ func (h *handlers) handleFile(w http.ResponseWriter, r *http.Request) {
 // annotationResponse is the JSON shape of a single annotation.
 type annotationResponse struct {
 	Comment  string `json:"comment"`
+	EndLine  int    `json:"endLine"` // last line of a block comment, 0 for a line comment
 	Outdated bool   `json:"outdated"`
 }
 
@@ -107,6 +125,7 @@ func fileAnnotations(anns map[int]*store.Annotation) map[string]annotationRespon
 	for line, ann := range anns {
 		result[strconv.Itoa(line)] = annotationResponse{
 			Comment:  ann.Comment,
+			EndLine:  ann.EndLine,
 			Outdated: ann.Outdated,
 		}
 	}
@@ -135,6 +154,7 @@ func (h *handlers) handleGetAnnotations(w http.ResponseWriter, r *http.Request) 
 type annotationRequest struct {
 	Path    string `json:"path"`
 	Line    int    `json:"line"`
+	EndLine int    `json:"endLine"` // last line of a block comment, 0 for a line comment
 	Comment string `json:"comment"`
 }
 
@@ -149,6 +169,10 @@ func (h *handlers) handleSetAnnotation(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, "path and line (>= 1) are required", http.StatusBadRequest)
 		return
 	}
+	if req.EndLine != 0 && req.EndLine < req.Line {
+		jsonError(w, "endLine must not be before line", http.StatusBadRequest)
+		return
+	}
 	if _, ok := h.resolvePath(req.Path); !ok {
 		jsonError(w, "invalid path", http.StatusBadRequest)
 		return
@@ -158,7 +182,7 @@ func (h *handlers) handleSetAnnotation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := h.store.Set(req.Path, req.Line, req.Comment); err != nil {
+	if err := h.store.Set(req.Path, req.Line, req.EndLine, req.Comment); err != nil {
 		jsonError(w, fmt.Sprintf("failed to save: %v", err), http.StatusInternalServerError)
 		return
 	}
@@ -231,6 +255,16 @@ func (h *handlers) handleDeleteReview(w http.ResponseWriter, r *http.Request) {
 func (h *handlers) handleChromaCSS(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/css")
 	w.Write([]byte(highlight.CSS()))
+}
+
+// isRenderable reports whether a file is markdown, which can be shown rendered
+// as well as highlighted.
+func isRenderable(path string) bool {
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".md", ".markdown":
+		return true
+	}
+	return false
 }
 
 // isBinary reports whether content looks like binary data rather than text.

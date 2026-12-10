@@ -85,6 +85,37 @@ func Highlight(filename, content string) Result {
 	return Result{HTML: buf.String(), Language: lang}
 }
 
+// Block returns syntax-highlighted HTML for a code sample in the named
+// language. Unlike Highlight, the result has no line numbers and no line
+// anchors, so its lines cannot be mistaken for the lines of a file. An empty or
+// unknown language is shown as plain text.
+func Block(lang, code string) string {
+	var lexer chroma.Lexer
+	if lang != "" {
+		lexer = lexers.Get(lang)
+	}
+	if lexer == nil {
+		lexer = lexers.Fallback
+	}
+	lexer = chroma.Coalesce(lexer)
+
+	style := styles.Get("github")
+	if style == nil {
+		style = styles.Fallback
+	}
+
+	iterator, err := lexer.Tokenise(nil, code)
+	if err != nil {
+		return plainResult(code).HTML
+	}
+
+	var buf bytes.Buffer
+	if err := html.New(html.WithClasses(true)).Format(&buf, style, iterator); err != nil {
+		return plainResult(code).HTML
+	}
+	return buf.String()
+}
+
 // plainResult renders content as escaped, unhighlighted HTML. It is used when
 // the file cannot be tokenised or formatted, where returning the source as it
 // is would let the browser interpret it as markup.

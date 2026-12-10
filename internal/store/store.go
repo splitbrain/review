@@ -17,6 +17,7 @@ const ContextRadius = 3
 // Annotation holds a review comment with its source context.
 type Annotation struct {
 	Comment     string   `json:"comment"`
+	EndLine     int      `json:"endLine"`  // last line of a block comment, 0 for a line comment
 	Context     []string `json:"-"`        // stored context lines (without line-number prefix)
 	ContextFrom int      `json:"-"`        // first line number of context block
 	Outdated    bool     `json:"outdated"` // true if context no longer matches source
@@ -26,6 +27,7 @@ type Annotation struct {
 // piece of code.
 func (a *Annotation) equal(b *Annotation) bool {
 	return a.Comment == b.Comment &&
+		a.EndLine == b.EndLine &&
 		a.Outdated == b.Outdated &&
 		a.ContextFrom == b.ContextFrom &&
 		slices.Equal(a.Context, b.Context)
@@ -84,18 +86,22 @@ func (s *Store) notifyChange() {
 	}
 }
 
-// Set adds or updates a comment on a specific file and line. The surrounding
-// source lines are recorded with it so the annotation can be followed when the
-// code later moves.
-func (s *Store) Set(file string, line int, comment string) error {
+// Set adds or updates a comment on a specific file and line. An endLine after
+// line makes it a comment on the block of lines from line to endLine, any
+// other endLine a comment on the single line. The surrounding source lines are
+// recorded with it so the annotation can be followed when the code later moves.
+func (s *Store) Set(file string, line, endLine int, comment string) error {
 	s.mu.Lock()
 
 	if s.data[file] == nil {
 		s.data[file] = make(map[int]*Annotation)
 	}
-	ann := &Annotation{Comment: strings.TrimSpace(comment)}
+	ann := &Annotation{Comment: strings.TrimSpace(comment), EndLine: normalizeEndLine(line, endLine)}
 	if lines, err := readFileLines(s.srcRoot, file); err == nil {
-		ann.Context, ann.ContextFrom = contextAround(lines, line, ContextRadius)
+		if ann.EndLine > len(lines) {
+			ann.EndLine = normalizeEndLine(line, len(lines))
+		}
+		ann.Context, ann.ContextFrom = contextAround(lines, line, ann.EndLine, ContextRadius)
 	}
 	s.data[file][line] = ann
 	err := s.flush()
@@ -105,6 +111,15 @@ func (s *Store) Set(file string, line int, comment string) error {
 		s.notifyChange()
 	}
 	return err
+}
+
+// normalizeEndLine returns the end line of a comment that starts on line, which
+// is 0 unless endLine lies after line.
+func normalizeEndLine(line, endLine int) int {
+	if endLine <= line {
+		return 0
+	}
+	return endLine
 }
 
 // Delete removes a comment from a specific file and line.

@@ -7,14 +7,18 @@
     openDirs: {},
     currentFile: null,
     language: '',
-    annotations: {},      // line → {comment, outdated} for current file
-    allAnnotations: {},   // path → {line → {comment, outdated}} for all files
+    annotations: {},      // line → {comment, endLine, outdated} for current file
+    allAnnotations: {},   // path → {line → {comment, endLine, outdated}} for all files
     diffLines: {},        // line → "added"|"modified" for current file
     diffHunks: [],        // [{startLine, endLine, diff}] for current file
     diffDeletions: [],    // [{afterLine, hunkIndex}] for current file
     totalLines: 0,        // number of lines in the current file
     scrollPositions: {},  // path → scrollTop of the code view when the file was left
+    views: {},            // path → "source"|"rendered", the view the file was last shown in
+    renderable: false,    // the current file can be shown rendered
+    rendered: false,      // the code view shows the current file rendered
     editingLine: null,
+    editingEndLine: 0,    // last line of the block being commented on, 0 for one line
     gitStatuses: {},
     wsConnected: false,
   };
@@ -375,8 +379,9 @@
     const path = state.currentFile;
     if (!path) return;
 
+    const rendered = state.views[path] === 'rendered';
     const [fileData, annData] = await Promise.all([
-      api('GET', '/api/file?path=' + encodeURIComponent(path)),
+      api('GET', '/api/file?path=' + encodeURIComponent(path) + (rendered ? '&view=rendered' : '')),
       annotations || api('GET', '/api/annotations?path=' + encodeURIComponent(path)),
     ]);
     // Another file was opened while this one was loading
@@ -387,12 +392,31 @@
     state.diffHunks = fileData.diffHunks || [];
     state.diffDeletions = fileData.diffDeletions || [];
     state.annotations = annData;
+    state.renderable = !!fileData.renderable;
+    state.rendered = rendered;
 
+    const viewSwitch = state.renderable ? `
+      <span class="view-switch">
+        <button type="button" data-view="source" class="${rendered ? '' : 'active'}">Source</button>
+        <button type="button" data-view="rendered" class="${rendered ? 'active' : ''}">Rendered</button>
+      </span>` : '';
     codeHeader.innerHTML = `
       <span class="file-path">${escapeHtml(path)}</span>
-      <span class="lang-badge">${escapeHtml(state.language)}</span>
+      <span class="code-header-tools">${viewSwitch}
+        <span class="lang-badge">${escapeHtml(state.language)}</span>
+      </span>
     `;
-    codeContent.innerHTML = fileData.html;
+    codeContent.classList.toggle('source-view', !rendered);
+    if (rendered) {
+      codeContent.innerHTML = '<div class="markdown-body">' + fileData.html + '</div>';
+      // A followed link opens beside the review rather than replacing it
+      codeContent.querySelectorAll('.markdown-body a[href]').forEach(a => {
+        a.target = '_blank';
+        a.rel = 'noopener';
+      });
+    } else {
+      codeContent.innerHTML = fileData.html;
+    }
     codeContent.scrollTop = scrollTop;
     renderCodeView();
     renderCommentList();
@@ -436,6 +460,86 @@
     }
   }
 
+  // Show the open file in the other view. The line at the top of the view stays
+  // at the top.
+  async function switchView(view) {
+    const path = state.currentFile;
+    if (!path || !state.renderable || (view === 'rendered') === state.rendered) return;
+
+    const line = topLine();
+    state.views[path] = view;
+    try {
+      await loadCurrentFile(state.annotations, 0);
+    } catch (e) {
+      showToast('Failed to switch the view: ' + e.message, true);
+      return;
+    }
+    if (state.currentFile === path) scrollToLine(line);
+  }
+
+  // The pixel offset of an element from the top of the scrolled code view.
+  function offsetIn(el) {
+    return el.getBoundingClientRect().top - codeContent.getBoundingClientRect().top + codeContent.scrollTop;
+  }
+
+  // The first line whose element ends below the top of the visible code view.
+  // In the rendered view, this is the first line of the innermost block there.
+  function topLine() {
+    const top = codeContent.getBoundingClientRect().top;
+    if (state.rendered) {
+      let best = null;
+      for (const el of codeContent.querySelectorAll('.markdown-body [data-line]')) {
+        if (el.getBoundingClientRect().bottom <= top) continue;
+        if (best && !best.contains(el)) break;
+        best = el;
+      }
+      return best ? Number(best.dataset.line) : 1;
+    }
+
+    // Lines are in order from top to bottom, so a binary search finds the line
+    // without measuring every line of the file
+    let low = 1;
+    let high = state.totalLines;
+    let line = 1;
+    while (low <= high) {
+      const mid = (low + high) >> 1;
+      const lineEl = lineElement(mid);
+      if (lineEl && lineEl.getBoundingClientRect().bottom > top) {
+        line = mid;
+        high = mid - 1;
+      } else {
+        low = mid + 1;
+      }
+    }
+    return line;
+  }
+
+  // Scroll the code view so that the element of a line is at the top.
+  function scrollToLine(line) {
+    const el = state.rendered ? blockFor(line) : lineElement(line);
+    if (el) codeContent.scrollTop = offsetIn(el);
+  }
+
+  // The innermost rendered block that contains a line, or the next block when
+  // no block contains it. Blocks are in the order of their first lines.
+  function blockFor(line) {
+    let found = null;
+    for (const el of codeContent.querySelectorAll('.markdown-body [data-line]')) {
+      const start = Number(el.dataset.line);
+      if (start > line) return found || el;
+      if (line <= Number(el.dataset.lineEnd)) found = el;
+    }
+    return found;
+  }
+
+  // The innermost rendered block with exactly the given lines, or the block
+  // that holds the first line when there is no such block.
+  function blockElement(line, endLine) {
+    const blocks = codeContent.querySelectorAll(
+      `.markdown-body [data-line="${line}"][data-line-end="${endLine || line}"]`);
+    return blocks.length ? blocks[blocks.length - 1] : blockFor(line);
+  }
+
   // The gutter cell of a line carries the id chroma generated for it, which
   // makes looking a line up a hash lookup rather than a walk over the file.
   function lineElement(lineNum) {
@@ -471,7 +575,19 @@
   // the container rather than per line, of which a large file holds tens of
   // thousands.
   function attachCodeViewHandlers() {
+    codeHeader.addEventListener('click', (e) => {
+      const button = e.target.closest('[data-view]');
+      if (button) switchView(button.dataset.view);
+    });
+
     codeContent.addEventListener('click', (e) => {
+      if (state.rendered) {
+        // Following a link or selecting text does not start a comment
+        if (e.target.closest('a') || !window.getSelection().isCollapsed) return;
+        const block = e.target.closest('[data-line]');
+        if (block) clickBlock(Number(block.dataset.line), Number(block.dataset.lineEnd), block);
+        return;
+      }
       const lineEl = e.target.closest('.line');
       if (!lineEl) return;
       const lineNum = lineNumberOf(lineEl);
@@ -479,6 +595,12 @@
     });
 
     codeContent.addEventListener('mouseover', (e) => {
+      if (state.rendered) {
+        // The diff marker of a block is drawn left of the block's box
+        const hunk = blockHunks.get(e.target);
+        if (hunk && e.clientX < e.target.getBoundingClientRect().left) showDiffTooltip(e, hunk);
+        return;
+      }
       const gutter = e.target.closest('.ln');
       if (!gutter) return;
 
@@ -497,28 +619,91 @@
   // Draw the diff and comment markers over the file just loaded. Only the lines
   // that carry one are touched.
   function renderCodeView() {
-    // Counted before the deletion markers are inserted: those carry the same
-    // class but stand between lines rather than being ones, and counting them
-    // would push every scrollbar marker up the strip.
-    state.totalLines = codeContent.querySelectorAll('.chroma .line').length;
+    if (state.rendered) {
+      // Code blocks hold lines too, but none of them are lines of the file
+      state.totalLines = 0;
+      renderBlockDiffMarkers();
+    } else {
+      // Counted before the deletion markers are inserted: those carry the same
+      // class but stand between lines rather than being ones, and counting them
+      // would push every scrollbar marker up the strip.
+      state.totalLines = codeContent.querySelectorAll('.chroma .line').length;
 
-    for (const [lineNum, type] of Object.entries(state.diffLines)) {
-      const lineEl = lineElement(lineNum);
-      if (lineEl) lineEl.classList.add('diff-' + type);
+      for (const [lineNum, type] of Object.entries(state.diffLines)) {
+        const lineEl = lineElement(lineNum);
+        if (lineEl) lineEl.classList.add('diff-' + type);
+      }
     }
 
-    for (const [lineNum, ann] of Object.entries(state.annotations)) {
-      const lineEl = lineElement(lineNum);
-      if (!lineEl) continue;
-      lineEl.classList.add('has-comment');
-      if (ann.outdated) lineEl.classList.add('has-outdated-comment');
-    }
+    renderCommentMarkers();
 
     // Keep the line being commented on marked after a redraw
-    if (state.editingLine) selectLine(lineElement(state.editingLine));
+    if (state.editingLine) selectLine(editingElement());
 
-    renderDeletionMarkers();
+    if (!state.rendered) renderDeletionMarkers();
     renderScrollbarMarkers();
+  }
+
+  // The diff hunk shown by the marker of each top level rendered block.
+  let blockHunks = new WeakMap();
+
+  // Mark each top level rendered block that holds a changed line. A block with
+  // added and modified lines, or with lines deleted after one of its lines,
+  // shows as modified. Nested blocks get no marker of their own.
+  function renderBlockDiffMarkers() {
+    blockHunks = new WeakMap();
+    codeContent.querySelectorAll('.markdown-body > [data-line]').forEach((el, i) => {
+      const start = Number(el.dataset.line);
+      const end = Number(el.dataset.lineEnd);
+      let type = null;
+      let hunk = null;
+      for (let n = start; n <= end; n++) {
+        const lineType = state.diffLines[n];
+        if (!lineType) continue;
+        type = type && type !== lineType ? 'modified' : lineType;
+        hunk = hunk || hunkAt(n);
+      }
+      for (const del of state.diffDeletions) {
+        if ((del.afterLine >= start && del.afterLine <= end) || (i === 0 && del.afterLine === 0)) {
+          type = 'modified';
+          hunk = hunk || state.diffHunks[del.hunkIndex] || null;
+        }
+      }
+      if (!type) return;
+      el.classList.add('diff-' + type);
+      if (hunk) blockHunks.set(el, hunk);
+    });
+  }
+
+  // The element of the line or block being commented on.
+  function editingElement() {
+    return state.rendered
+      ? blockElement(state.editingLine, state.editingEndLine)
+      : lineElement(state.editingLine);
+  }
+
+  // Mark every line a comment covers, which is all lines of a block comment. In
+  // the rendered view, the block that holds the first line is marked.
+  function renderCommentMarkers() {
+    clearCommentMarkers();
+    if (state.rendered) {
+      for (const [lineNum, ann] of Object.entries(state.annotations)) {
+        const block = blockFor(Number(lineNum));
+        if (!block) continue;
+        block.classList.add('has-comment');
+        if (ann.outdated) block.classList.add('has-outdated-comment');
+      }
+      return;
+    }
+    for (const [lineNum, ann] of Object.entries(state.annotations)) {
+      const first = Number(lineNum);
+      for (let n = first; n <= Math.max(first, ann.endLine || 0); n++) {
+        const lineEl = lineElement(n);
+        if (!lineEl) continue;
+        lineEl.classList.add('has-comment');
+        if (ann.outdated) lineEl.classList.add('has-outdated-comment');
+      }
+    }
   }
 
   // Take the comment markers off every line of the open file, for when the
@@ -527,6 +712,11 @@
     codeContent.querySelectorAll('.has-comment').forEach(lineEl => {
       lineEl.classList.remove('has-comment', 'has-outdated-comment');
     });
+  }
+
+  // The label of a comment's lines: one line, or the range of a block.
+  function lineLabel(line, endLine) {
+    return endLine ? `Lines ${line} to ${endLine}` : `Line ${line}`;
   }
 
   // Insert a marker for each block of lines the diff removed.
@@ -557,18 +747,33 @@
     let strip = document.querySelector('.scrollbar-markers');
     if (strip) strip.remove();
 
-    const totalLines = state.totalLines;
-    if (totalLines === 0) return;
-
+    // Each marker is placed at a fraction of the strip's height
     const markers = [];
-    for (const [line, type] of Object.entries(state.diffLines)) {
-      markers.push({ line: Number(line), color: type === 'added' ? '#16a34a' : '#d97706' });
-    }
-    for (const del of state.diffDeletions) {
-      markers.push({ line: del.afterLine || 1, color: '#dc2626' });
-    }
-    for (const line of Object.keys(state.annotations)) {
-      markers.push({ line: Number(line), color: 'rgb(37, 99, 235)' });
+    if (state.rendered) {
+      // Rendered blocks have no fixed height per line, so a marker is placed
+      // where its block is in the scrolled content
+      const height = codeContent.scrollHeight;
+      if (height === 0) return;
+      codeContent.querySelectorAll('.markdown-body > .diff-added, .markdown-body > .diff-modified').forEach(el => {
+        markers.push({ top: offsetIn(el) / height, color: el.classList.contains('diff-added') ? '#16a34a' : '#d97706' });
+      });
+      for (const line of Object.keys(state.annotations)) {
+        const block = blockFor(Number(line));
+        if (block) markers.push({ top: offsetIn(block) / height, color: 'rgb(37, 99, 235)' });
+      }
+    } else {
+      const totalLines = state.totalLines;
+      if (totalLines === 0) return;
+      const at = line => (line - 1) / totalLines;
+      for (const [line, type] of Object.entries(state.diffLines)) {
+        markers.push({ top: at(Number(line)), color: type === 'added' ? '#16a34a' : '#d97706' });
+      }
+      for (const del of state.diffDeletions) {
+        markers.push({ top: at(del.afterLine || 1), color: '#dc2626' });
+      }
+      for (const line of Object.keys(state.annotations)) {
+        markers.push({ top: at(Number(line)), color: 'rgb(37, 99, 235)' });
+      }
     }
     if (markers.length === 0) return;
 
@@ -580,7 +785,7 @@
     markers.forEach(m => {
       const mark = document.createElement('div');
       mark.className = 'scrollbar-mark';
-      mark.style.top = ((m.line - 1) / totalLines * 100) + '%';
+      mark.style.top = (m.top * 100) + '%';
       mark.style.backgroundColor = m.color;
       strip.appendChild(mark);
     });
@@ -606,12 +811,27 @@
 
   // Click a line to add/edit comment
   function clickLine(lineNum) {
-    selectLine(lineElement(lineNum));
-
-    state.editingLine = lineNum;
     const ann = state.annotations[lineNum];
+    openEditor(lineNum, ann ? ann.endLine || 0 : 0, lineElement(lineNum));
+  }
 
-    editorLineLabel.textContent = 'Line ' + lineNum;
+  // Click a rendered block to comment on all of its lines. The comment that
+  // starts on the block's first line is opened, and a save makes it cover the
+  // block.
+  function clickBlock(line, endLine, block) {
+    openEditor(line, endLine > line ? endLine : 0, block);
+  }
+
+  // Open the editor for the comment on the lines from line to endLine, with el
+  // marked as the element being commented on.
+  function openEditor(line, endLine, el) {
+    selectLine(el);
+
+    state.editingLine = line;
+    state.editingEndLine = endLine;
+    const ann = state.annotations[line];
+
+    editorLineLabel.textContent = lineLabel(line, endLine);
     editorTextarea.value = ann ? ann.comment : '';
     updateEditorVisibility();
     editorTextarea.focus();
@@ -627,22 +847,18 @@
       await api('POST', '/api/annotations', {
         path: state.currentFile,
         line: state.editingLine,
+        endLine: state.editingEndLine,
         comment: text,
       });
 
-      state.annotations[state.editingLine] = { comment: text, outdated: false };
+      const ann = { comment: text, endLine: state.editingEndLine, outdated: false };
+      state.annotations[state.editingLine] = ann;
       if (!state.allAnnotations[state.currentFile]) {
         state.allAnnotations[state.currentFile] = {};
       }
-      state.allAnnotations[state.currentFile][state.editingLine] = { comment: text, outdated: false };
+      state.allAnnotations[state.currentFile][state.editingLine] = { ...ann };
 
-      // Update gutter
-      const lineEl = lineElement(state.editingLine);
-      if (lineEl) {
-        lineEl.classList.add('has-comment');
-        lineEl.classList.remove('has-outdated-comment');
-      }
-
+      renderCommentMarkers();
       annotationsChanged();
     } catch (e) {
       showToast('Failed to save: ' + e.message, true);
@@ -667,13 +883,7 @@
         }
       }
 
-      // Update gutter
-      const lineEl = lineElement(state.editingLine);
-      if (lineEl) {
-        lineEl.classList.remove('has-comment');
-        lineEl.classList.remove('has-outdated-comment');
-      }
-
+      renderCommentMarkers();
       annotationsChanged();
     } catch (e) {
       showToast('Failed to delete: ' + e.message, true);
@@ -683,6 +893,7 @@
   // Put the editor away, leaving no line marked as being commented on.
   function closeEditor() {
     state.editingLine = null;
+    state.editingEndLine = 0;
     selectLine(null);
     updateEditorVisibility();
   }
@@ -712,7 +923,7 @@
       const outdatedBadge = ann && ann.outdated ? '<span class="outdated-badge">outdated</span>' : '';
       return `
         <div class="comment-item${outdatedClass}" data-comment-line="${lineNum}">
-          <div class="comment-line">Line ${lineNum} ${outdatedBadge}</div>
+          <div class="comment-line">${lineLabel(lineNum, ann.endLine)} ${outdatedBadge}</div>
           <div class="comment-text">${escapeHtml(ann ? ann.comment : '')}</div>
         </div>
       `;
@@ -722,10 +933,10 @@
     commentList.querySelectorAll('.comment-item').forEach(item => {
       item.addEventListener('click', () => {
         const ln = parseInt(item.dataset.commentLine, 10);
-        clickLine(ln);
-        // Scroll to line
-        const lineEl = lineElement(ln);
-        if (lineEl) lineEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        const ann = state.annotations[ln];
+        const el = state.rendered ? blockFor(ln) : lineElement(ln);
+        openEditor(ln, ann ? ann.endLine || 0 : 0, el);
+        if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
       });
     });
   }

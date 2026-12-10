@@ -9,6 +9,7 @@ The tool was vibecoded as a simple way to review agentic coded files. The markdo
 - **File tree navigation** — browse the project with expandable directories
 - **Inline annotations** — click any line to add, edit, or delete review comments
 - **Syntax highlighting** — powered by [Chroma](https://github.com/alecthomas/chroma)
+- **Rendered markdown** — show a markdown file as rendered HTML and click a paragraph, heading, list item, table row or code block to comment on all of its source lines
 - **Git status integration** — files and directories are color-coded by git status (modified, staged, untracked, etc.)
 - **Git diff markers** — changed, added, and deleted lines are marked in the gutter; hover to see the full diff hunk
 - **Compare against a base** — review an already committed branch by diffing it against a branch, tag, or commit
@@ -75,10 +76,36 @@ Highlighting and diff hunks then cover everything that changed between that revi
 The tool serves a three-panel web UI:
 
 1. **File tree** (left) — project files with git status indicators and comment markers
-2. **Code viewer** (center) — syntax-highlighted source with clickable lines
+2. **Code viewer** (center) — syntax-highlighted source with clickable lines, or rendered markdown with clickable blocks
 3. **Comment sidebar** (right) — list of annotations for the current file and an editor
 
 Annotations are stored in memory and flushed to `REVIEW.md` in the project root on every change. The markdown file groups comments by file and includes a few lines of code context around each annotated line, so it remains useful on its own.
+
+### The REVIEW.md Format
+
+Each file has a section with the heading `` ## `path` ``. Each comment has a `#### Line N` heading. A comment on a block of lines, as the rendered markdown view makes, has the heading `#### Line N to M`. When the commented code cannot be found any more, ` (outdated)` follows the line number or the range.
+
+The comment text follows the heading. A fenced block with the info string `<lang> context` closes each comment. It holds the commented lines and three lines above and below them, each as `N: text`:
+
+````markdown
+## `docs/setup.md`
+
+#### Line 12 to 14
+
+This paragraph contradicts the install section.
+
+```markdown context
+9: ## Install
+10: 
+11: Run the installer.
+12: The installer needs root rights,
+13: but you can also use the user mode
+14: with the --user flag.
+15: 
+16: ## Configure
+17: 
+```
+````
 
 ## API
 
@@ -87,9 +114,9 @@ The tool exposes a JSON API for the frontend:
 | Method | Endpoint | Description |
 |--------|----------|-------------|
 | `GET` | `/api/tree` | File tree structure |
-| `GET` | `/api/file?path=<path>` | Syntax-highlighted file content with diff data |
+| `GET` | `/api/file?path=<path>` | Syntax-highlighted file content with diff data; add `&view=rendered` to get a markdown file as rendered HTML |
 | `GET` | `/api/annotations?path=<path>` | Annotations (all or per-file) |
-| `POST` | `/api/annotations` | Create or update an annotation |
+| `POST` | `/api/annotations` | Create or update an annotation; an optional `endLine` makes it a comment on a block of lines |
 | `DELETE` | `/api/annotations` | Delete an annotation |
 | `GET` | `/api/git-status` | Git status for all files |
 | `GET` | `/api/config` | Review settings, currently the base revision |

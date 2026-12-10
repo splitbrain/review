@@ -15,7 +15,7 @@ const contextMarker = "context"
 
 var (
 	fileHeaderRe  = regexp.MustCompile("^## `(.+)`$")
-	lineHeaderRe  = regexp.MustCompile(`^#### Line (\d+)(.*)$`)
+	lineHeaderRe  = regexp.MustCompile(`^#### Line (\d+)(?: to (\d+))?(.*)$`)
 	contextLineRe = regexp.MustCompile(`^(\d+):(?: (.*))?$`)
 	startedRe     = regexp.MustCompile(`^_Started: (.+)_$`)
 	fenceRe       = regexp.MustCompile("^(`{3,}|~{3,})")
@@ -49,6 +49,7 @@ func parse(path string) (map[string]map[int]*Annotation, string, error) {
 		started     string
 		currentFile string
 		currentLine int
+		endLine     int
 		outdated    bool
 		body        []string
 		collecting  bool
@@ -64,6 +65,7 @@ func parse(path string) (map[string]map[int]*Annotation, string, error) {
 		if comment != "" && currentFile != "" {
 			data[currentFile][currentLine] = &Annotation{
 				Comment:     comment,
+				EndLine:     endLine,
 				Context:     context,
 				ContextFrom: contextFrom,
 				Outdated:    outdated,
@@ -95,7 +97,9 @@ func parse(path string) (map[string]map[int]*Annotation, string, error) {
 		if m := lineHeaderRe.FindStringSubmatch(line); m != nil && currentFile != "" {
 			save()
 			currentLine, _ = strconv.Atoi(m[1])
-			outdated = strings.Contains(m[2], "outdated")
+			endLine, _ = strconv.Atoi(m[2])
+			endLine = normalizeEndLine(currentLine, endLine)
+			outdated = strings.Contains(m[3], "outdated")
 			collecting = true
 			continue
 		}

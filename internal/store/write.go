@@ -52,11 +52,14 @@ func serialize(data map[string]map[int]*Annotation, started string) string {
 
 		for _, lineNum := range lineNums {
 			ann := lines[lineNum]
-			if ann.Outdated {
-				b.WriteString(fmt.Sprintf("\n#### Line %d (outdated)\n\n", lineNum))
-			} else {
-				b.WriteString(fmt.Sprintf("\n#### Line %d\n\n", lineNum))
+			b.WriteString(fmt.Sprintf("\n#### Line %d", lineNum))
+			if ann.EndLine > 0 {
+				b.WriteString(fmt.Sprintf(" to %d", ann.EndLine))
 			}
+			if ann.Outdated {
+				b.WriteString(" (outdated)")
+			}
+			b.WriteString("\n\n")
 			b.WriteString(escapeComment(ann.Comment))
 
 			if len(ann.Context) > 0 {
@@ -115,9 +118,10 @@ func formatContext(lines []string, from int) string {
 	return b.String()
 }
 
-// contextAround returns the lines surrounding lineNum together with the line
-// number the block starts at. Line numbers are 1-based.
-func contextAround(lines []string, lineNum, radius int) ([]string, int) {
+// contextAround returns the lines surrounding the lines from lineNum to endLine
+// together with the line number the block starts at. An endLine of 0 stands
+// for the single line lineNum. Line numbers are 1-based.
+func contextAround(lines []string, lineNum, endLine, radius int) ([]string, int) {
 	if lineNum < 1 || lineNum > len(lines) {
 		return nil, 0
 	}
@@ -125,7 +129,7 @@ func contextAround(lines []string, lineNum, radius int) ([]string, int) {
 	if start < 1 {
 		start = 1
 	}
-	end := lineNum + radius
+	end := max(lineNum, endLine) + radius
 	if end > len(lines) {
 		end = len(lines)
 	}

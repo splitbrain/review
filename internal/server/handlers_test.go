@@ -194,6 +194,80 @@ func TestFileEndpoint_MultilineContent(t *testing.T) {
 	}
 }
 
+// TestFileEndpoint_Renderable checks that only markdown files are marked as
+// renderable.
+func TestFileEndpoint_Renderable(t *testing.T) {
+	ts, _, cleanup := setupTestServer(t)
+	defer cleanup()
+
+	for path, want := range map[string]bool{"README.md": true, "hello.go": false} {
+		resp, err := http.Get(ts.URL + "/api/file?path=" + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var result struct {
+			Renderable bool `json:"renderable"`
+		}
+		err = json.NewDecoder(resp.Body).Decode(&result)
+		resp.Body.Close()
+		if err != nil {
+			t.Fatalf("failed to decode file response: %v", err)
+		}
+		if result.Renderable != want {
+			t.Errorf("%s: expected renderable=%v", path, want)
+		}
+	}
+}
+
+// TestFileEndpoint_Rendered checks that the rendered view returns HTML with the
+// source lines of each block.
+func TestFileEndpoint_Rendered(t *testing.T) {
+	ts, _, cleanup := setupTestServer(t)
+	defer cleanup()
+
+	resp, err := http.Get(ts.URL + "/api/file?path=README.md&view=rendered")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		t.Fatalf("expected 200, got %d: %s", resp.StatusCode, string(body))
+	}
+
+	var result struct {
+		HTML       string `json:"html"`
+		Language   string `json:"language"`
+		Renderable bool   `json:"renderable"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		t.Fatalf("failed to decode file response: %v", err)
+	}
+	if !strings.Contains(result.HTML, `<h1 data-line="1" data-line-end="1">Test Project</h1>`) {
+		t.Errorf("expected a rendered heading, got: %s", result.HTML)
+	}
+	if !strings.Contains(result.HTML, `<p data-line="3" data-line-end="3">`) {
+		t.Errorf("expected a rendered paragraph, got: %s", result.HTML)
+	}
+	if !result.Renderable || result.Language == "" {
+		t.Errorf("expected the other fields to stay, got renderable=%v language=%q", result.Renderable, result.Language)
+	}
+}
+
+func TestFileEndpoint_RenderedNotRenderable(t *testing.T) {
+	ts, _, cleanup := setupTestServer(t)
+	defer cleanup()
+
+	resp, err := http.Get(ts.URL + "/api/file?path=hello.go&view=rendered")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("expected 400 for a file that cannot be rendered, got %d", resp.StatusCode)
+	}
+}
+
 func TestFileEndpoint_SubdirFile(t *testing.T) {
 	ts, _, cleanup := setupTestServer(t)
 	defer cleanup()
@@ -267,9 +341,10 @@ func TestFileEndpoint_NonexistentFile(t *testing.T) {
 
 // ---- /api/annotations tests ----
 
-// annotationObj is the new response shape: {comment, outdated}
+// annotationObj is the response shape of a single annotation.
 type annotationObj struct {
 	Comment  string `json:"comment"`
+	EndLine  int    `json:"endLine"`
 	Outdated bool   `json:"outdated"`
 }
 
@@ -591,6 +666,53 @@ func TestAnnotations_SetValidation_NegativeLine(t *testing.T) {
 
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Errorf("expected 400 for negative line, got %d", resp.StatusCode)
+	}
+}
+
+// TestAnnotations_SetBlock checks that the end line of a block comment is
+// stored and returned.
+func TestAnnotations_SetBlock(t *testing.T) {
+	ts, _, cleanup := setupTestServer(t)
+	defer cleanup()
+
+	body := `{"path":"hello.go","line":3,"endLine":5,"comment":"the whole function"}`
+	resp, err := http.Post(ts.URL+"/api/annotations", "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200, got %d", resp.StatusCode)
+	}
+
+	resp2, err := http.Get(ts.URL + "/api/annotations?path=hello.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp2.Body.Close()
+
+	var annots map[string]annotationObj
+	if err := json.NewDecoder(resp2.Body).Decode(&annots); err != nil {
+		t.Fatalf("failed to decode annotations: %v", err)
+	}
+	if got := annots["3"]; got.Comment != "the whole function" || got.EndLine != 5 {
+		t.Errorf("expected a block comment on lines 3 to 5, got %+v", got)
+	}
+}
+
+func TestAnnotations_SetValidation_EndLineBeforeLine(t *testing.T) {
+	ts, _, cleanup := setupTestServer(t)
+	defer cleanup()
+
+	body := `{"path":"hello.go","line":3,"endLine":2,"comment":"test"}`
+	resp, err := http.Post(ts.URL+"/api/annotations", "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("expected 400 for an end line before the line, got %d", resp.StatusCode)
 	}
 }
 

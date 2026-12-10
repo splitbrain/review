@@ -31,3 +31,22 @@ func TestPlainResult(t *testing.T) {
 		t.Errorf("expected plaintext, got %q", res.Language)
 	}
 }
+
+// TestBlock checks that a code sample is highlighted without line anchors, and
+// that a sample in an unknown language is still escaped.
+func TestBlock(t *testing.T) {
+	res := Block("go", "func x() {}")
+	if !strings.Contains(res, `class="kd"`) {
+		t.Errorf("expected highlighted go code, got: %s", res)
+	}
+	if strings.Contains(res, `id="L`) || strings.Contains(res, `class="ln"`) {
+		t.Errorf("expected no line numbers, got: %s", res)
+	}
+
+	for _, lang := range []string{"", "nosuchlang"} {
+		res := Block(lang, `<script>alert("x")</script>`)
+		if strings.Contains(res, "<script>") {
+			t.Errorf("unescaped markup for language %q: %s", lang, res)
+		}
+	}
+}

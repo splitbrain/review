@@ -80,7 +80,7 @@ func (s *Store) checkDrift(filePath string) bool {
 		if len(ann.Context) == 0 {
 			// Nothing recorded to compare against, as in files written before
 			// the context was stored: adopt the current source as reference.
-			if ctx, from := contextAround(fileLines, lineNum, ContextRadius); len(ctx) > 0 {
+			if ctx, from := contextAround(fileLines, lineNum, ann.EndLine, ContextRadius); len(ctx) > 0 {
 				ann.Context, ann.ContextFrom = ctx, from
 				changed = true
 			}
@@ -106,6 +106,9 @@ func (s *Store) checkDrift(filePath string) bool {
 			if newLine >= 1 {
 				ann.ContextFrom = newFrom
 				ann.Outdated = false
+				if ann.EndLine > 0 {
+					ann.EndLine += delta
+				}
 				if newLine != lineNum {
 					relocations = append(relocations, relocation{
 						oldLine: lineNum,

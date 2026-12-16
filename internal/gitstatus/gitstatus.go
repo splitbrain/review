@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"fmt"
 	"os/exec"
-	"path/filepath"
 	"strings"
 )
 
@@ -22,7 +21,8 @@ const (
 	StatusConflict  Status = "conflict"  // merge conflict
 )
 
-// FileStatuses maps relative file paths to their git status.
+// FileStatuses maps relative file paths to their git status. Paths are kept as
+// git reports them, separated by slashes on every platform.
 type FileStatuses map[string]Status
 
 // Base identifies the commit a review is compared against.
@@ -80,38 +80,45 @@ func Get(dir string, base Base) FileStatuses {
 		return statusesSince(dir, base)
 	}
 
-	// Get porcelain status. core.quotepath=false keeps non-ASCII paths
-	// (e.g. umlauts) unquoted so they match the paths reported by the file tree.
+	// Get porcelain status. -z emits NUL-separated, unquoted paths, so names with
+	// spaces or non-ASCII characters match the paths reported by the file tree.
 	// Untracked files are listed individually because the file tree shows them
 	// individually too; a collapsed directory entry would match none of them.
 	// A directory that is no git repository fails here, which is the answer a
 	// separate check would have given.
-	cmd := exec.Command("git", "-c", "core.quotepath=false", "status", "--porcelain", "-uall")
+	cmd := exec.Command("git", "status", "--porcelain", "-z", "-uall")
 	cmd.Dir = dir
 	out, err := cmd.Output()
 	if err != nil {
 		return nil
 	}
 
+	// Porcelain paths are relative to the repository root, which may lie above dir
+	prefix, err := repoPrefix(dir)
+	if err != nil {
+		return nil
+	}
+
 	result := make(FileStatuses)
-	scanner := bufio.NewScanner(bytes.NewReader(out))
-	for scanner.Scan() {
-		line := scanner.Text()
-		if len(line) < 4 {
+	entries := strings.Split(string(out), "\x00")
+	for i := 0; i < len(entries); i++ {
+		entry := entries[i]
+		if len(entry) < 4 {
 			continue
 		}
 
-		x := line[0] // index (staging area) status
-		y := line[1] // working tree status
-		path := strings.TrimSpace(line[3:])
+		x := entry[0] // index (staging area) status
+		y := entry[1] // working tree status
 
-		// Handle renames: "R  old -> new"
-		if idx := strings.Index(path, " -> "); idx >= 0 {
-			path = path[idx+4:]
+		// Renames and copies are followed by an entry holding the old path
+		if x == 'R' || x == 'C' || y == 'R' || y == 'C' {
+			i++
 		}
 
-		// Make path relative and clean
-		path = filepath.Clean(path)
+		path, ok := strings.CutPrefix(entry[3:], prefix)
+		if !ok {
+			continue // outside of dir
+		}
 
 		status := classifyStatus(x, y)
 		if status != StatusNone {
@@ -122,6 +129,18 @@ func Get(dir string, base Base) FileStatuses {
 	return result
 }
 
+// repoPrefix returns the path of dir relative to the root of its repository,
+// with a trailing slash. It is empty when dir is the root itself.
+func repoPrefix(dir string) (string, error) {
+	cmd := exec.Command("git", "rev-parse", "--show-prefix")
+	cmd.Dir = dir
+	out, err := cmd.Output()
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimRight(string(out), "\r\n"), nil
+}
+
 // statusesSince reports how the working tree differs from the base commit,
 // covering both committed and uncommitted changes. Untracked files are listed
 // as well since they are part of what is under review.
@@ -129,8 +148,9 @@ func statusesSince(dir string, base Base) FileStatuses {
 	result := make(FileStatuses)
 
 	// core.quotepath=false keeps non-ASCII paths (e.g. umlauts) unquoted so they
-	// match the paths reported by the file tree.
-	cmd := exec.Command("git", "-c", "core.quotepath=false", "diff", "--name-status", base.Commit)
+	// match the paths reported by the file tree. --relative reports them relative
+	// to dir, which may be a subdirectory of the repository.
+	cmd := exec.Command("git", "-c", "core.quotepath=false", "diff", "--name-status", "--relative", base.Commit)
 	cmd.Dir = dir
 	out, err := cmd.Output()
 	if err != nil {
@@ -147,7 +167,7 @@ func statusesSince(dir string, base Base) FileStatuses {
 		path := fields[len(fields)-1]
 		status := classifyDiffStatus(fields[0][0])
 		if status != StatusNone {
-			result[filepath.Clean(path)] = status
+			result[path] = status
 		}
 	}
 
@@ -157,7 +177,7 @@ func statusesSince(dir string, base Base) FileStatuses {
 		scanner := bufio.NewScanner(bytes.NewReader(out))
 		for scanner.Scan() {
 			if path := scanner.Text(); path != "" {
-				result[filepath.Clean(path)] = StatusUntracked
+				result[path] = StatusUntracked
 			}
 		}
 	}

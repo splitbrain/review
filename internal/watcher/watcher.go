@@ -179,6 +179,8 @@ func (w *Watcher) loop() {
 			if err != nil {
 				continue
 			}
+			// The store and the client separate paths by slashes on every platform
+			relPath = filepath.ToSlash(relPath)
 
 			// A file appearing or going away changes the tree the client shows
 			if ev.Has(fsnotify.Create) || ev.Has(fsnotify.Remove) || ev.Has(fsnotify.Rename) {

@@ -229,3 +229,58 @@ func TestNewFileIsReported(t *testing.T) {
 		t.Error("a new file was not reported")
 	}
 }
+
+// TestSubdirectoryFileIsReported verifies that edits to viewed and to annotated
+// files below the root are reported with slash-separated paths.
+func TestSubdirectoryFileIsReported(t *testing.T) {
+	const rel = "sub/f.go"
+
+	tests := map[string]struct {
+		setup func(t *testing.T, st *store.Store, w *Watcher)
+		want  string
+	}{
+		"viewed": {
+			setup: func(t *testing.T, st *store.Store, w *Watcher) {
+				w.WatchFile(rel)
+			},
+			want: "source-changed",
+		},
+		"annotated": {
+			setup: func(t *testing.T, st *store.Store, w *Watcher) {
+				if err := st.Set(rel, 1, 0, "a comment"); err != nil {
+					t.Fatal(err)
+				}
+			},
+			want: "file-changed",
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			st, w, dir := newTestWatcher(t)
+			path := filepath.Join(dir, rel)
+			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte("l1\nl2\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			tc.setup(t, st, w)
+			drainEvents(w)
+
+			// Moving the annotated line makes the drift check report the file
+			if err := os.WriteFile(path, []byte("new\nl1\nl2\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			select {
+			case ev := <-w.Events():
+				if ev.Type != tc.want || ev.Path != rel {
+					t.Errorf("expected %s for %s, got %s for %q", tc.want, rel, ev.Type, ev.Path)
+				}
+			case <-time.After(3 * time.Second):
+				t.Error("edit to a file in a subdirectory was not reported")
+			}
+		})
+	}
+}
